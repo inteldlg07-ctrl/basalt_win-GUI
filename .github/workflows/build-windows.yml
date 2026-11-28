@@ -1,1 +1,124 @@
+name: Build Windows package
+
+on:
+  push:
+    branches:
+      - build/windows-package
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13.1.0
+        uses: Jimver/cuda-toolkit@v0.2.30
+        with:
+          cuda: '13.1.0'
+          method: 'local'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Check build tools
+        shell: pwsh
+        run: |
+          cmake --version
+          ninja --version
+          nvcc --version
+          dotnet --version
+
+      - name: Configure MSVC 14.44
+        shell: pwsh
+        run: |
+          . .\tools\windows\vsenv.ps1 -Toolset 14.44
+          if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+            throw "MSVC 14.44 (v143) was not found on this runner."
+          }
+          cl.exe 2>&1 | Select-Object -First 4
+
+      - name: Build Basalt engine for Blackwell (sm_120)
+        shell: pwsh
+        run: |
+          . .\tools\windows\vsenv.ps1 -Toolset 14.44
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
+          cmake --build build-win --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "Basalt engine build failed." }
+          if (-not (Test-Path .\bin\basalt.exe)) { throw "bin\basalt.exe was not produced." }
+          if (-not (Test-Path .\bin\basalt-vision.exe)) { throw "bin\basalt-vision.exe was not produced." }
+
+      - name: Build desktop GUI
+        shell: pwsh
+        run: |
+          dotnet publish tools/windows/desktop/BasaltDesktop.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o tools/windows/desktop/publish
+          if ($LASTEXITCODE -ne 0) { throw "Desktop GUI publish failed." }
+          if (-not (Test-Path .\tools\windows\desktop\publish\BasaltWinGUI.exe)) {
+            throw "BasaltWinGUI.exe was not produced."
+          }
+
+      - name: Prepare embedded Python environment
+        shell: pwsh
+        run: |
+          py -3.12 -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+          .\.venv\Scripts\python.exe -c "import numpy, yaml, jinja2, PIL, psutil; print('Python runtime dependencies OK')"
+
+      - name: Assemble portable folder
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "Basalt-WinGUI"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          git archive --format=tar HEAD | tar -xf - -C $stage
+          if ($LASTEXITCODE -ne 0) { throw "Could not export source tree." }
+
+          Copy-Item .\bin -Destination $stage -Recurse -Force
+          Copy-Item .\.venv -Destination $stage -Recurse -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools\windows\desktop\publish") | Out-Null
+          Copy-Item .\tools\windows\desktop\publish\* (Join-Path $stage "tools\windows\desktop\publish") -Recurse -Force
+          Copy-Item .\tools\windows\basalt_config.example.json (Join-Path $stage "basalt_config.json") -Force
+
+          $webview = Join-Path $stage "Instalar-WebView2.exe"
+          Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile $webview
+
+          @'
+          BASALT WIN+GUI - WINDOWS 10/11 x64
+
+          1. Ejecuta Instalar-WebView2.exe una vez si Microsoft Edge WebView2 Runtime no esta instalado.
+          2. Ejecuta tools\windows\desktop\publish\BasaltWinGUI.exe.
+          3. En la interfaz, abre el Loader y selecciona tu modelo .basalt.
+
+          El paquete incluye el motor compilado para NVIDIA Blackwell (CUDA sm_120),
+          la interfaz de escritorio y el entorno Python. No incluye modelos.
+          Necesitas un controlador NVIDIA compatible y una GPU Blackwell.
+          No instales el CUDA Toolkit en el PC para ejecutar el paquete: basta el driver NVIDIA.
+          '@ | Set-Content -Path (Join-Path $stage "LEEME-INSTALACION.txt") -Encoding UTF8
+
+          $zip = Join-Path $env:RUNNER_TEMP "Basalt-WinGUI-Windows-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal
+          if (-not (Test-Path $zip)) { throw "Package ZIP was not created." }
+          "PACKAGE=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Basalt-WinGUI-Windows-x64
+          path: ${{ runner.temp }}/Basalt-WinGUI-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
 
